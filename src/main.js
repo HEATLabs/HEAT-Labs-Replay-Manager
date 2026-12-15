@@ -1100,6 +1100,85 @@ function unarchiveReplay(sourcePath, gameDir) {
     }
 }
 
+// Launch environment cleanup
+const LAUNCH_ENV_TYPE = 'LaunchEnvironmentSettings';
+const LAUNCH_ENV_BINARY = 'start_protected_game.exe';
+const PROJECT_FILE_NAME = 'coldwar.project';
+
+function isProtectedLaunchEnv(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+    if (typeof value.environmentBinary !== 'string') return false;
+    const binary = value.environmentBinary.replace(/\\/g, '/').split('/').pop().toLowerCase();
+    return binary === LAUNCH_ENV_BINARY;
+}
+
+// Mutates `node` in place and returns how many blocks were removed
+function stripLaunchEnvironment(node) {
+    let removed = 0;
+    if (Array.isArray(node)) {
+        for (let i = node.length - 1; i >= 0; i--) {
+            const item = node[i];
+            if (isProtectedLaunchEnv(item) && (item.__type__ === LAUNCH_ENV_TYPE || item.__type__ === undefined)) {
+                node.splice(i, 1);
+                removed++;
+            } else {
+                removed += stripLaunchEnvironment(item);
+            }
+        }
+    } else if (node && typeof node === 'object') {
+        for (const key of Object.keys(node)) {
+            const value = node[key];
+            if (key === LAUNCH_ENV_TYPE && isProtectedLaunchEnv(value)) {
+                delete node[key];
+                removed++;
+            } else {
+                removed += stripLaunchEnvironment(value);
+            }
+        }
+    }
+    return removed;
+}
+
+// Cleans <install>/coldwar.project (the file the launcher reads via ../coldwar.project)
+async function ensureProjectClean(binDir) {
+    const projectPath = path.resolve(binDir, '..', PROJECT_FILE_NAME);
+    let raw;
+    try {
+        raw = await fs.readFile(projectPath, 'utf8');
+    } catch (e) {
+        // Missing or unreadable project file: nothing to clean, let the launcher report it
+        return { ok: true, removed: 0 };
+    }
+
+    let parsed;
+    try {
+        parsed = JSON.parse(raw.replace(/^\uFEFF/, ''));
+    } catch (e) {
+        // Not strict JSON, so it cannot be edited safely
+        if (raw.includes(LAUNCH_ENV_TYPE) && raw.toLowerCase().includes(LAUNCH_ENV_BINARY)) {
+            return {
+                ok: false,
+                message: 'The project file contains LaunchEnvironmentSettings but could not be parsed, so it could not be removed.'
+            };
+        }
+        return { ok: true, removed: 0 };
+    }
+
+    const removed = stripLaunchEnvironment(parsed);
+    if (removed === 0) return { ok: true, removed: 0 };
+
+    try {
+        await fs.writeFile(projectPath, JSON.stringify(parsed, null, 2), 'utf8');
+        console.log(`Removed ${removed} LaunchEnvironmentSettings block(s) from ${projectPath}`);
+        return { ok: true, removed };
+    } catch (e) {
+        return {
+            ok: false,
+            message: 'Could not remove LaunchEnvironmentSettings from the project file: ' + e.message
+        };
+    }
+}
+
 // Launch Args
 function buildLaunchArgs(replayRef) {
     const target = replayRef.archived ? replayRef.fullPath : replayRef.filename;
@@ -1397,6 +1476,15 @@ ipcMain.handle('launch-replay', async (event, replayRef) => {
             return {
                 status: 'file-gone',
                 message: 'The replay file no longer exists. It may have been deleted by the game\'s replay rotation.'
+            };
+        }
+
+        // The replay will not play while the protected-game launch block is in the project file
+        const cleanup = await ensureProjectClean(chosenBinDir);
+        if (!cleanup.ok) {
+            return {
+                status: 'error',
+                message: cleanup.message
             };
         }
 

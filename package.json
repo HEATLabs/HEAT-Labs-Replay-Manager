@@ -1,6 +1,6 @@
 {
   "name": "heatlabs-replaymanager",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "HEAT Labs Replay Manager - Desktop Application by HEAT Labs Team",
   "main": "src/main.js",
   "scripts": {
